@@ -229,6 +229,24 @@ def rerank(ledger, handler, tmp_path, *, policy=True):
         provider.close()
 
 
+def test_controlled_rerank_rejects_input_above_settlement_cap_before_post(tmp_path):
+    from mktkb.rag.errors import RerankError
+    ledger = make_ledger(tmp_path)
+    handler = rerank_handler(usage={'total_tokens': 10})
+    provider = BailianRerankProvider(
+        live_config(tmp_path), budget=ledger, transport=httpx.MockTransport(handler),
+        settlement_policy=build_policy('rerank', model='gte-rerank-v2'),
+    )
+    try:
+        with pytest.raises(RerankError):
+            provider.rerank('q', ['a' * 3100, 'b' * 3100])
+        assert len(handler.calls) == 0
+        provider.rerank('q', ['valid'])
+        assert len(handler.calls) == 1
+    finally:
+        provider.close()
+
+
 def chat(ledger, handler, tmp_path, *, policy=True):
     provider = DeepSeekChatProvider(
         live_config(tmp_path),

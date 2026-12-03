@@ -134,3 +134,14 @@ class CrossField(FactRejected):
 class UnsupportedClaim(FactRejected):
     def __init__(self, message: str = "回答含无法由引用证据支持的内容") -> None:
         super().__init__("UNSUPPORTED_CLAIM", message)
+
+
+class FabricatedSource(FactRejected):
+    """回答引用了资料库里并不存在的制度/条文标题（或证据已明确否定该标题）。
+
+    与 ``ForgedValue`` 分开：这不是“某个数值没依据”，而是**整条依据链是伪造的**。
+    产品入口据此返回 ``not_found``（资料库中不存在该制度），而不是服务异常。
+    """
+
+    def __init__(self, message: str = "回答引用了资料库中不存在的制度或条文标题") -> None:
+        super().__init__("FABRICATED_SOURCE", message)

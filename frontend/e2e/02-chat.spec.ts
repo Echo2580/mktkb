@@ -4,6 +4,23 @@ import { BACKEND_URL, EMPLOYEE_STATE } from './support/env';
 test.describe('员工问答、来源与会话', () => {
   test.use({ storageState: EMPLOYEE_STATE });
 
+  test('可选择当前会话中已引用的资料继续提问', async ({ page }) => {
+    await page.goto('/chat');
+    await page.getByLabel('输入你的问题').fill('领取活动物料需要哪些步骤？');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const first = page.locator('.message-assistant').last();
+    await expect(first).toContainText('负责人确认', { timeout: 15000 });
+    await first.getByRole('button', { name: '查看依据' }).first().click();
+    await page.getByRole('dialog').getByRole('button', { name: '选择此资料提问' }).click();
+    await expect(page.getByText('已选择资料：', { exact: false })).toBeVisible();
+    await page.getByLabel('输入你的问题').fill('请概述本文件的内容。');
+    const posted = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/messages'));
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const request = await posted;
+    expect(request.postDataJSON().selected_source.source_id).toBeTruthy();
+    await expect(page.locator('.message-assistant').last()).toContainText('登记表', { timeout: 15000 });
+  });
+
   test('示例问题填入、发送、回答与来源详情', async ({ page }) => {
     await page.goto('/chat');
     await expect(page.getByRole('heading', { name: '有什么需要查询的？' })).toBeVisible();

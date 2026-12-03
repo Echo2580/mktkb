@@ -628,10 +628,13 @@ class BailianRerankProvider:
                 )
         # 官方计费口径：查询 token 按候选数计；请求总 token 同时受请求上限约束。
         tokens_upper = query_tokens * len(docs) + sum(doc_tokens)
-        if tokens_upper > self.config.rerank_max_request_tokens:
+        request_cap = self.config.rerank_max_request_tokens
+        if self.settlement_policy is not None:
+            request_cap = min(request_cap, self.settlement_policy.total_tokens_cap)
+        if tokens_upper > request_cap:
             raise RerankError(
                 f"rerank 请求 token 上界 {tokens_upper} 超过上限 "
-                f"{self.config.rerank_max_request_tokens}"
+                f"{request_cap}"
             )
         # 预留按官方请求上限而不是按估算用量打折，保证任何通过校验的请求都被覆盖。
         reserve_cny = max(

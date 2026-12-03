@@ -88,6 +88,46 @@ def _clean_usage(usage: Mapping[str, Any] | None) -> dict[str, int]:
     return clean
 
 
+#: 只描述**本笔**响应自身用量/质量的结算拒绝原因。
+#:
+#: 这些原因出现时：本次调用已在供应商侧真实发生，``_rejected_result_event`` 已按预留金额
+#: 全额保留保守占用（不释放、不退款、不重试），账本与授权本身没有被破坏。因此它们不构成
+#: 需要停机（fail closed）的完整性异常——停机会让一次可归属的单笔超界拖停整个进程。
+#: 其余原因（``binding_*``／``reservation_request_sha256_missing``／
+#: ``legacy_reservation_without_policy``／``invalid_policy_snapshot``）属于配置或账本完整性
+#: 异常，仍按“失败即停”处理。
+PER_REQUEST_SETTLEMENT_REASONS: frozenset[str] = frozenset(
+    {
+        "over_cap_total",
+        "over_cap_prompt",
+        "over_cap_completion",
+        "total_tokens_zero",
+        "total_mismatch",
+        "usage_contradiction",
+        "unknown_usage_field",
+        "usage_not_mapping",
+        "usage_key_not_string",
+        "cache_split_mismatch",
+        "reasoning_over_completion",
+        "content_incomplete",
+        "content_not_parsed",
+        "finish_reason_not_stop",
+        "output_invalid",
+        "http_status_invalid",
+        "streamed_not_false",
+    }
+)
+
+
+def is_per_request_settlement_rejection(exc: BaseException) -> bool:
+    """该异常是否是“本笔用量/质量超界”的结算拒绝（可归属、可继续服务）。"""
+
+    if not isinstance(exc, SettlementNotReleasable):
+        return False
+    reason = str(getattr(exc, "reason", "") or "")
+    return reason in PER_REQUEST_SETTLEMENT_REASONS
+
+
 class SettlementNotReleasable(BudgetError):
     """版本化结算拒绝释放：保持该笔预留全额占用，调用方必须停止。"""
 

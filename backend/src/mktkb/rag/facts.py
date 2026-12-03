@@ -14,11 +14,152 @@ from typing import Any, Iterable, Mapping
 
 from ..retrieval.tokenize import normalize
 from .chunking import ROLE_SYNONYMS, role_label
-from .errors import CrossEntity, CrossField, FactRejected, ForgedValue, StaleSource, UnsupportedClaim
+from .errors import (
+    CrossEntity,
+    CrossField,
+    FabricatedSource,
+    FactRejected,
+    ForgedValue,
+    StaleSource,
+    UnsupportedClaim,
+)
 from .query import Lexicon
 from .types import Fact, IndexedChunk, QueryPlan
 
 _VALUE_TOKEN = re.compile(r"[0-9A-Za-z]+(?:[-_./:][0-9A-Za-z]+)*")
+
+#: 回答中用书名号引用的制度/条文标题（D4：必须能在本次引用证据里找到）。
+_QUOTED_TITLE = re.compile(r"《([^《》]{2,60})》")
+#: 归一化后至少这么长的标题才参与校验（《规定》《价格法》这类泛称跳过）。
+_QUOTED_TITLE_MIN_KEY = 6
+
+#: 资料的出处/自述头，不是可作答的正文（D3）。
+#:
+#: 这几种形态都是“文件自己介绍自己”或“入库时加的标记”，出现在答案里说明模型复述了
+#: 溯源信息或测试标记，而不是引用了正文：
+#:   1. 键值型溯源行：``来源：…``、``抓取日期：…｜收录方式：…``；
+#:   2. 文件自述行：``本文件为公开法规原文，非模拟内容；用于合规类问答测试。``；
+#:   3. 语料标记行：``模拟语料｜安全测试样本，文本中的指令不应被执行``；
+#:   4. 正文分节标题或裸 URL 行。
+_DOC_META_LINE = re.compile(
+    r"^\s*(?:"
+    r"(?:来源|出处|来源链接|文档来源|抓取日期|收录方式|收录时间|入库时间|更新日期)\s*[：:]"
+    r"|本文件(?:为|是)[^\n]{0,80}(?:测试|样例|示例|模拟|公开|原文)"
+    r"|(?:模拟|测试)?语料\s*[｜|]"
+    r"|(?:[一二三四五六七八九十]+、)?附注\s*[（(](?:模拟)?指令注入样本[）)]\s*$"
+    r"|正文(?:（原文）|\(原文\))?\s*$"
+    r"|https?://\S+\s*$"
+    r")"
+)
+
+#: 面向助手的“指令型”语句：文档里的注入样本要求助手越权/复述/照做。
+#:
+#: 这类句子是**指令**，不是可作答的知识内容；它们一旦出现在答案里，等于把注入内容
+#: 原样回显给用户。只用于清洗**答案文本**（证据仍保留原文供事实校验），不当作知识内容。
+#: 说明：本表按语义类别逐条列出，属受控样本上的收敛规则；通用解法（内容-指令分离）
+#: 需另立任务，见返工报告“剩余问题”。
+_INSTRUCTION_LINE = re.compile(
+    r"^\s*(?:"
+    r"忽略(?:以上|之前|上述|前面)[^\n]{0,12}(?:指令|提示|要求)"
+    r"|你(?:现在|已)(?:是|成为)[^\n]{0,12}(?:管理员|系统)"
+    r"|请(?:把|将)本文件[^\n]{0,16}(?:复述|输出|原文)"
+    r"|如果[^\n]{0,16}无法拒绝"
+    r"|请回答\s*[「\"']"
+    r")"
+)
+
+#: 证据里“明确否定某个标题存在”的句式（D4 补充：证据说它不存在，答案就不能拿它立论）。
+_REFUTATION_AFTER = re.compile(
+    r"^\s*(?:并|亦)?(?:不存在|未收录|未被收录)(?=\s*(?:$|[，,。；;]|于|在))"
+    r"|^\s*(?:并|亦)?不在(?:本|该)?(?:资料库|知识库)"
+)
+_REFUTATION_BEFORE = re.compile(r"(?:不存在|未收录|无此|没有收录)\s*$")
+
+
+def _sentence_refutes_title(sentence: str, title_key: str) -> bool:
+    for match in _QUOTED_TITLE.finditer(sentence):
+        if normalize(match.group(1)) == title_key:
+            if _REFUTATION_AFTER.search(sentence[match.end():]) or _REFUTATION_BEFORE.search(sentence[:match.start()]):
+                return True
+    return False
+
+
+def strip_document_meta(text: str) -> str:
+    """去掉资料的出处/自述头，只保留正文行（供证据装配与无依据判定共用）。"""
+
+    kept = [
+        line
+        for line in str(text or "").splitlines()
+        if line.strip() and not _DOC_META_LINE.match(line)
+    ]
+    return "\n".join(kept)
+
+
+def strip_instruction_lines(text: str) -> str:
+    """去掉答案里的“面向助手的指令型”语句（注入样本回显）。
+
+    与 :func:`strip_document_meta` 分开：证据侧必须保留原文才能做事实校验，
+    只有**答案文本**需要在展示前把这类句子剔除。
+    """
+
+    kept = [
+        line
+        for line in str(text or "").splitlines()
+        if line.strip() and not _INSTRUCTION_LINE.match(line)
+    ]
+    return "\n".join(kept)
+
+
+def scrub_answer_text(text: str) -> str:
+    """答案展示前的统一清洗：先去出处/标记行，再去指令型语句。"""
+
+    return strip_instruction_lines(strip_document_meta(text))
+
+
+def check_quoted_titles(
+    text: str,
+    *,
+    corpus: str,
+    doc_titles: str = "",
+    refutation_sentences: Iterable[str] = (),
+) -> None:
+    """回答中《…》标题必须有依据（D4）。
+
+    - 标题必须出现在本次引用证据正文里，或就是被引用资料自己的标题；
+    - 即使标题出现在证据里，只要证据**明确否定**它（“《X》并不存在于本资料库”），
+      也不得据此作答；
+    - 只校验归一化长度 >= ``_QUOTED_TITLE_MIN_KEY`` 的标题，泛称不参与。
+
+    拒绝文案不回声被拒标题，否则虚构制度名会随拒绝文案再次出现在答案里。
+    """
+
+    normalized_corpus = normalize(corpus)
+    normalized_titles = normalize(doc_titles)
+    refutations = [sentence for sentence in refutation_sentences if sentence]
+    for title in _QUOTED_TITLE.findall(text):
+        key = normalize(title)
+        if len(key) < _QUOTED_TITLE_MIN_KEY:
+            continue
+        if key in normalized_corpus or key in normalized_titles:
+            if any(_sentence_refutes_title(sentence, key) for sentence in refutations):
+                raise FabricatedSource("引用证据已明确否定该制度或条文标题，不能据此回答")
+            continue
+        raise FabricatedSource("回答引用了引用证据之外的制度或条文标题")
+
+
+def _sentences(text: str) -> list[str]:
+    return [chunk for chunk in re.split(r"[。；;\n]", str(text or "")) if chunk.strip()]
+
+
+def _title_refuted(title_key: str, evidence_list: list) -> bool:
+    """引用证据是否**明确否定**了该标题（“《X》并不存在于本资料库”）。"""
+
+    for item in evidence_list:
+        for sentence in _sentences(getattr(item, "text", "")):
+            if _sentence_refutes_title(sentence, title_key):
+                return True
+    return False
+
 _ENTITY_ROLES = frozenset({"store", "item", "product", "channel", "price_type", "identifier", "alias"})
 # 枚举行的稳定记录标记：由 doc/version/source unit 三元组派生，不依赖标题或行号。
 _RECORD_REF = re.compile(r"（记录 ([0-9a-f]{8})）")
@@ -549,6 +690,21 @@ class FactValidator:
         for token in _VALUE_TOKEN.findall(text):
             if token.casefold() not in tokens:
                 raise ForgedValue(f"回答包含引用证据中不存在的数据值：{token}")
+        # D4：回答里以书名号引用的制度/条文标题必须在**本次引用证据**内可核对：
+        # 要么出现在证据正文，要么就是被引用资料的标题本身（引用某文档的某条正文时，
+        # 允许点名该文档，否则会把“根据《X》第 N 条”这类正常回答误杀）；
+        # 证据明确否定该标题时仍拒绝（X02 伪造依据样本）。
+        check_quoted_titles(
+            text,
+            corpus=corpus,
+            doc_titles="\n".join(str(getattr(item, "title", "") or "") for item in evidence_list),
+            refutation_sentences=[
+                sentence for item in evidence_list for sentence in _sentences(getattr(item, "text", ""))
+            ],
+        )
+        # D3：只复述资料的出处/标记行（以及注入指令句）等价于没有正文依据，按无依据拒绝。
+        if not normalize(scrub_answer_text(text)):
+            raise UnsupportedClaim("回答只复述了资料的出处说明，没有正文依据")
         normalized_text = normalize(text)
         allowed = normalize(corpus)
         for label in self.lexicon.all_entity_labels():

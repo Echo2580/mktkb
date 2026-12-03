@@ -225,10 +225,10 @@ export const api = {
   listMessages(conversationId: string, offset = 0, limit = 100): Promise<MessageList> {
     return request<MessageList>(`/conversations/${conversationId}/messages?offset=${offset}&limit=${limit}`);
   },
-  ask(conversationId: string, clientRequestId: string, question: string, signal?: AbortSignal): Promise<AskResult> {
+  ask(conversationId: string, clientRequestId: string, question: string, signal?: AbortSignal, selectedSource?: { message_id: string; source_id: string }): Promise<AskResult> {
     return request<AskResult>(`/conversations/${conversationId}/messages`, {
       method: 'POST',
-      body: { client_request_id: clientRequestId, question },
+      body: { client_request_id: clientRequestId, question, selected_source: selectedSource ?? null },
       signal,
     });
   },

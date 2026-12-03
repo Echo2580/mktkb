@@ -738,6 +738,19 @@ def _fuse(
             return reranked + tail
         except Exception as exc:
             diagnostics["rerank_error"] = getattr(exc, "code", type(exc).__name__)
+            # P0-D1：结算拒绝是全进程级账务事件（此前会误停整个执行器）。这里除了原有
+            # “重排失败回退 RRF”语义不变，额外把稳定错误码与拒绝原因写进本轮诊断，
+            # 让该笔异常在 trace 上可归属，而不是被回退吞掉。
+            settlement_reason = getattr(exc, "reason", None)
+            if isinstance(settlement_reason, str) and settlement_reason:
+                diagnostics["rerank_error"] = (
+                    f"{diagnostics['rerank_error']}:{settlement_reason}"
+                )
+                if getattr(exc, "code", None) in {
+                    "SETTLEMENT_NOT_RELEASABLE",
+                    "SETTLEMENT_BOUNDARY_ANOMALY",
+                }:
+                    diagnostics["settlement_rejection"] = diagnostics["rerank_error"]
             diagnostics["rerank"] = {"error": diagnostics["rerank_error"]}
             # 既有语义是“重排失败回退 RRF、异常不外抛”；Span 记录错误状态，不改变控制流。
             rerank_span.annotate(status="error", error_code=diagnostics["rerank_error"])

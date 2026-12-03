@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..entity_identity import build_entity_key, identifier_value
@@ -124,6 +125,11 @@ _ROLE_SUFFIX_EXCLUSIONS: dict[str, tuple[str, ...]] = {"price": ("评价",)}
 def field_role(name: object) -> str | None:
     """字段名 -> 角色；支持带单位/括号的表头（如“价格(元)”）。"""
     normalized = normalize_field(name)
+    return _field_role_normalized(normalized)
+
+
+@lru_cache(maxsize=4096)
+def _field_role_normalized(normalized: str) -> str | None:
     if not normalized:
         return None
     for role, synonyms in ROLE_SYNONYMS.items():

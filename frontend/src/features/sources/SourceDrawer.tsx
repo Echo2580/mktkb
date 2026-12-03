@@ -14,6 +14,7 @@ interface SourceDrawerProps {
   sourceId: string;
   title: string;
   onClose: () => void;
+  onSelect?: () => void;
 }
 
 interface UnavailableInfo {
@@ -22,7 +23,7 @@ interface UnavailableInfo {
   versionNumber: number;
 }
 
-export function SourceDrawer({ messageId, sourceId, title, onClose }: SourceDrawerProps) {
+export function SourceDrawer({ messageId, sourceId, title, onClose, onSelect }: SourceDrawerProps) {
   const [source, setSource] = useState<SourceView | null>(null);
   const [unavailable, setUnavailable] = useState<UnavailableInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +85,9 @@ export function SourceDrawer({ messageId, sourceId, title, onClose }: SourceDraw
             <Icon name="lock" size={12} />
             来源为只读资料，不支持编辑
           </p>
+          {onSelect && source?.status === 'active' ? (
+            <button type="button" className="btn btn-primary btn-md" onClick={onSelect}>选择此资料提问</button>
+          ) : null}
           <button type="button" className="btn btn-secondary btn-md" onClick={onClose}>
             关闭来源
           </button>

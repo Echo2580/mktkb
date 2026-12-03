@@ -20,6 +20,7 @@ interface Pending {
   question: string;
   status: 'sending' | 'error';
   error?: string;
+  selectedSource?: SourceTarget | null;
 }
 
 interface SourceTarget {
@@ -49,6 +50,7 @@ export function ChatPage() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [liveResults, setLiveResults] = useState<Record<string, AskResult>>({});
   const [sourceTarget, setSourceTarget] = useState<SourceTarget | null>(null);
+  const [selectedSource, setSelectedSource] = useState<SourceTarget | null>(null);
   const [question, setQuestion] = useState('');
   const [composerError, setComposerError] = useState<string | null>(null);
   const [emptyKnowledgeBase, setEmptyKnowledgeBase] = useState(false);
@@ -104,6 +106,7 @@ export function ChatPage() {
 
   useEffect(() => {
     setSourceTarget(null);
+    setSelectedSource(null);
     setLiveResults({});
     if (!conversationId) {
       setMessages([]);
@@ -149,7 +152,7 @@ export function ChatPage() {
   }, [question]);
 
   const submit = useCallback(
-    async (rawQuestion: string, options: { requestId?: string } = {}) => {
+    async (rawQuestion: string, options: { requestId?: string; selectedSource?: SourceTarget | null } = {}) => {
       const text = rawQuestion.trim();
       if (!text) {
         setComposerError('请输入问题后再发送');
@@ -164,7 +167,8 @@ export function ChatPage() {
       inFlight.current = true;
       setComposerError(null);
       const requestId = options.requestId ?? newRequestId();
-      setPending({ requestId, question: text, status: 'sending' });
+      const chosen = options.requestId ? options.selectedSource ?? null : selectedSource;
+      setPending({ requestId, question: text, status: 'sending', selectedSource: chosen });
       const controller = new AbortController();
       let timedOut = false;
       const timer = window.setTimeout(() => {
@@ -179,7 +183,7 @@ export function ChatPage() {
           navigate(`/chat/${created.id}`, { replace: true });
           void shell.reloadConversations();
         }
-        const result = await api.ask(activeId, requestId, text, controller.signal);
+        const result = await api.ask(activeId, requestId, text, controller.signal, chosen ? { message_id: chosen.messageId, source_id: chosen.sourceId } : undefined);
         setLiveResults((previous) => ({ ...previous, [result.message_id]: result }));
         setQuestion('');
         const userMessage: MessageView = {
@@ -217,6 +221,7 @@ export function ChatPage() {
         setPending({
           requestId,
           question: text,
+          selectedSource: chosen,
           status: 'error',
           error: timedOut
             ? '请求超过 75 秒未返回。服务端可能仍在处理；点击“重试本次提问”会复用同一请求编号，不会重复生成回答。'
@@ -227,7 +232,7 @@ export function ChatPage() {
         inFlight.current = false;
       }
     },
-    [conversationId, loadMessages, navigate, push, scrollToBottom, shell],
+    [conversationId, loadMessages, navigate, push, scrollToBottom, selectedSource, shell],
   );
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -397,7 +402,7 @@ export function ChatPage() {
                           <button
                             type="button"
                             className="btn btn-primary btn-md"
-                            onClick={() => void submit(pending.question, { requestId: pending.requestId })}
+                            onClick={() => void submit(pending.question, { requestId: pending.requestId, selectedSource: pending.selectedSource })}
                           >
                             <Icon name="refresh-cw" size={13} />
                             重试本次提问
@@ -475,6 +480,12 @@ export function ChatPage() {
 
       <footer className="composer">
         <div className="composer-inner">
+          {selectedSource ? (
+            <div className="composer-label-row">
+              <span>已选择资料：{selectedSource.title}</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedSource(null)}>取消选择</button>
+            </div>
+          ) : null}
           <div className="composer-label-row">
             <label className="composer-label" htmlFor="question-input">
               输入你的问题
@@ -519,7 +530,7 @@ export function ChatPage() {
           ) : null}
           <p className="composer-note">
             <Icon name="shield-check" size={13} />
-            <span>回答依据当前已发布资料，请核对来源与生效时间；页面不保存或展示模型密钥。</span>
+            <span>回答依据当前已发布资料；可在回答的来源详情中选择资料后继续提问。</span>
           </p>
         </div>
       </footer>
@@ -530,6 +541,7 @@ export function ChatPage() {
           sourceId={sourceTarget.sourceId}
           title={sourceTarget.title}
           onClose={() => setSourceTarget(null)}
+          onSelect={() => { setSelectedSource(sourceTarget); setSourceTarget(null); textareaRef.current?.focus(); }}
         />
       ) : null}
     </>

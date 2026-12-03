@@ -43,9 +43,15 @@ class ConversationList(BaseModel):
     limit: int
 
 
+class SelectedSource(BaseModel):
+    message_id: uuid.UUID
+    source_id: uuid.UUID
+
+
 class AskRequest(BaseModel):
     client_request_id: uuid.UUID
     question: str = Field(max_length=QUESTION_MAX)
+    selected_source: SelectedSource | None = None
 
     @field_validator("question")
     @classmethod

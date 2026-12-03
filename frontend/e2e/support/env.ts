@@ -5,8 +5,8 @@ const SUPPORT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export const FRONTEND_ROOT = path.resolve(SUPPORT_DIR, '../..');
 export const PROJECT_ROOT = path.resolve(FRONTEND_ROOT, '..');
-export const E2E_DATA_DIR = path.join(FRONTEND_ROOT, '.e2e-data');
-export const AUTH_DIR = path.join(FRONTEND_ROOT, 'e2e', '.auth');
+export const E2E_DATA_DIR = process.env.T08_DATA_DIR || path.join(FRONTEND_ROOT, '.e2e-data');
+export const AUTH_DIR = process.env.T08_AUTH_DIR || path.join(FRONTEND_ROOT, 'e2e', '.auth');
 export const EVIDENCE_DIR = path.join(PROJECT_ROOT, 'docs', 'evidence', 'T08');
 export const FIXTURES_DIR = path.join(PROJECT_ROOT, 'fixtures', 'acceptance');
 export const PYTHON = path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe');

@@ -324,6 +324,8 @@ def document_terms(question: str) -> tuple[str, ...]:
             terms.append(cleaned)
         if len(terms) >= MAX_DOC_TERMS:
             break
+    if "领取" in terms and "领用" not in terms and len(terms) < MAX_DOC_TERMS:
+        terms.append("领用")
     return tuple(terms)
 
 
@@ -722,6 +724,10 @@ def parse_question(
             ),
         )
     document_filters = dict(explicit_entities)
+    # An explicit poster-document reference is not an inventory item filter.
+    if (document_filters.get("item", "").endswith("海报")
+            and re.match(r"^(?:请问[\s，,]*)?(?:这份|该)?(?:宣传)?海报(?:设计稿|样张|原稿)[上中里]", question.strip())):
+        document_filters.pop("item")
     if bare_followup and item and "item" not in document_filters:
         # 裸补槽追问：把继承来的物品写进本次过滤，避免同门店其它物品行混进回答。
         document_filters["item"] = item

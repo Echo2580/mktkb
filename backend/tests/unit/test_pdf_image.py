@@ -376,6 +376,19 @@ def test_unreliable_ocr_table_produces_no_records(tmp_path: Path):
     assert services.report["quality"]["complete"] is False
 
 
+@pytest.mark.parametrize('rows', [(), (("one cell",),)])
+def test_table_layout_with_multiline_ocr_preserves_text_without_inventing_rows(tmp_path: Path, rows):
+    path = _build_rule_table_image(tmp_path / 'table.png')
+    result = OCRPageResult(text='商品:柠檬茶\n会员价:3.20元/瓶\n生效:2026-10-01至2026-10-21', table_rows=rows)
+    services = _services(StubOCR(lambda page, mode: result))
+    units = _parse(path, 'png', services)
+    assert len(units) == 1
+    assert units[0].kind == 'image_text'
+    assert units[0].fields == {}
+    assert '会员价:3.20' in units[0].text
+    assert 'OCR_TABLE_UNRELIABLE_TEXT_FALLBACK' in units[0].warnings
+
+
 def test_tiling_preserves_source_bbox_mapping(tmp_path: Path):
     path = tmp_path / "gradient.png"
     image = Image.new("RGB", (800, 600))

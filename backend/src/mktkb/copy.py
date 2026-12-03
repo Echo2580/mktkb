@@ -144,6 +144,16 @@ _COPY_ENTRIES: tuple[CopyEntry, ...] = (
         service_error=True,
     ),
     _entry(
+        "MODEL_SETTLEMENT_REJECTED",
+        "本次调用已在服务商侧完成，但其用量超出单请求结算上界，已按预留金额保守记账并停止本次回答。"
+        "这是服务调用失败，不是资料中没有答案；"
+        "重复发送同样的内容不会自行恢复，请缩小问题范围或联系管理员核对账务。"
+        "服务端不会因重试而重复保存同一条回答。",
+        retryable=False,
+        material_related=False,
+        service_error=True,
+    ),
+    _entry(
         "MODEL_CALL_FAILED",
         "模型调用失败且原因未能归类，本次回答未完成。"
         "这是服务调用失败，不是资料中没有答案；"
@@ -151,6 +161,14 @@ _COPY_ENTRIES: tuple[CopyEntry, ...] = (
         retryable=True,
         material_related=False,
         service_error=True,
+    ),
+    _entry(
+        "FABRICATED_SOURCE_REFUSED",
+        "资料库中不存在你所询问的制度或条文，无法据此作答。"
+        "这不是资料中没有答案的推脱：本次回答引用的依据在资料库里查不到，"
+        "已拒绝给出未经依据支持的条款内容；请改为询问已收录的文件名称或条款。",
+        retryable=False,
+        material_related=True,
     ),
     _entry(
         "QA_INTERNAL_ERROR",
@@ -681,6 +699,7 @@ SERVICE_ERROR_CODES: tuple[str, ...] = (
     "MODEL_TIMEOUT",
     "MODEL_UNAVAILABLE",
     "MODEL_OUTPUT_INVALID",
+    "MODEL_SETTLEMENT_REJECTED",
     "MODEL_CALL_FAILED",
     "QA_INTERNAL_ERROR",
     "MODEL_POST_SEND_AUTH_DENIED",

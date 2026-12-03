@@ -5,7 +5,7 @@ import { defineConfig } from '@playwright/test';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, '..');
 const PYTHON = path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe');
-const DATA_DIR = path.join(HERE, '.e2e-data');
+const DATA_DIR = process.env.T08_DATA_DIR || path.join(HERE, '.e2e-data');
 const BACKEND = process.env.T08_BACKEND_ORIGIN || 'http://127.0.0.1:8077';
 const BASE = process.env.T08_BASE_URL || 'http://127.0.0.1:5173';
 

@@ -277,12 +277,27 @@ def parse_image(path: Path, kind: str, services: ParseServices) -> Iterator[Pars
     request_ids = [item.provider_request_id for _tile, item in results if item.provider_request_id]
     confidence = _combined_confidence([item.confidence for _tile, item in results])
     units: list[ParsedUnit] = []
+    fallback_text = False
 
     if mode == "table":
         rows: list[tuple[str | None, ...]] = []
         for _tile, result in results:
             rows.extend(result.table_rows)
         ok, reason, header, data_rows = validate_ocr_table(tuple(rows))
+        if not ok and len(rows) <= 1 and len([line for line in text.splitlines() if line.strip()]) >= 2:
+            # Preserve the OCR transcript as unstructured evidence for administrator review;
+            # it is not a validated table and no cell/row relationships are inferred.
+            fallback_text = True
+            for index, (tile, result) in enumerate(results, start=1):
+                if not result.text.strip():
+                    continue
+                locator = {"page": 1}
+                if tile["bbox"] is not None:
+                    locator["bbox"] = list(tile["bbox"])
+                units.append(ParsedUnit(kind="image_text", locator=locator, text=result.text,
+                    fields={}, warnings=["OCR_TABLE_UNRELIABLE_TEXT_FALLBACK"],
+                    unit_key=f"image_text:p1:t{index}"))
+            ok = True
         if not ok:
             _page_failed(
                 services,
@@ -345,6 +360,8 @@ def parse_image(path: Path, kind: str, services: ParseServices) -> Iterator[Pars
         text=text,
         table_rows=sum(1 for unit in units if unit.kind == "table_row"),
     )
+    if fallback_text:
+        services.report["pages"][0]["warning"] = "OCR_TABLE_UNRELIABLE_TEXT_FALLBACK"
     for unit in units:
         yield unit
 

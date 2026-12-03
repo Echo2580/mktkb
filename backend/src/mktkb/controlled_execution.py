@@ -49,6 +49,7 @@ from .providers.ocr_budgeted import (
     OCRBudgetRefused,
 )
 from .providers.types import OCRInput, OCRMode, OCRPageResult, CompletionInput, CompletionOutput
+from .rag.budget import is_per_request_settlement_rejection
 from .rag.config import positive_float_env, positive_int_env
 from .rag.controlled_usage import safe_dimensions, safe_error_code, safe_request_id
 from .rag.providers import post_counters
@@ -596,8 +597,14 @@ class _ControlledBudget:
         try:
             decision = self._inner.settle_usage(reservation, **kwargs)
         except BaseException as exc:
-            # usage 超 cap/矛盾/拒结算：实际调用已发生 ⇒ 停机并全额保留（由 J1 账本写入）。
-            ex._fail(exc)
+            if is_per_request_settlement_rejection(exc):
+                # D1：本笔用量/质量超界——调用已在供应商侧发生，J1 已按预留全额保留保守
+                # 占用（status=unknown，不释放、不重试）。这不是供应商故障，也不是账本完整性
+                # 异常，因此只把本笔记入计划计数，不停机；后续合规请求可在同一进程继续。
+                ex._finish_mapped(kind)
+            else:
+                # 使用量超 cap/矛盾/拒结算且属完整性异常：实际调用已发生 ⇒ 停机并全额保留。
+                ex._fail(exc)
             raise
         ex._finish_mapped(kind)
         return decision

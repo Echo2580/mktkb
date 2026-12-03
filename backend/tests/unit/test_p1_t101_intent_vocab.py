@@ -90,3 +90,17 @@ def test_regulation_question_detection() -> None:
     )
     assert not is_regulation_question("滨江店的宣传海报在哪里？")
     assert not is_regulation_question("抽奖式有奖销售的最高奖金额上限是多少？")
+
+
+def test_poster_document_reference_does_not_filter_as_inventory_item() -> None:
+    doc = intent_module.parse_question("海报设计稿上写的档期特价和限购是多少？", lexicon=_lexicon())
+    assert doc.intent is not None and doc.intent.mode == "document"
+    assert "item" not in doc.intent.entity_filters
+    record = intent_module.parse_question("城东店宣传海报的库存多少？", lexicon=_lexicon())
+    assert record.intent is not None and record.intent.entity_filters.get("item") == "宣传海报"
+
+
+def test_ordinary_poster_document_query_keeps_inventory_item_filter() -> None:
+    plan = intent_module.parse_question("宣传海报的制作流程是什么？", lexicon=_lexicon())
+    assert plan.intent is not None and plan.intent.mode == "document"
+    assert plan.intent.entity_filters.get("item") == "宣传海报"

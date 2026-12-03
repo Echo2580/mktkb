@@ -655,6 +655,14 @@ def _retrieve_documents(
         return EvidenceSet([], "none", 0, revision, [])
     total = len(units)
     truncated = total > limit
+    if truncated:
+        counts: dict[object, int] = {}
+        indexed = []
+        for unit in units:
+            position = counts.get(unit.document_id, 0)
+            counts[unit.document_id] = position + 1
+            indexed.append((position, unit))
+        units = [unit for _, unit in sorted(indexed, key=lambda item: item[0])]
     return EvidenceSet(units[:limit], "matches", total, revision, [], truncated)
 
 

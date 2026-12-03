@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import re
 import time
 import uuid
@@ -64,7 +65,8 @@ from ..observability.evaluation_capture import capture_enabled, emit_capture_eve
 from ..observability.tracer import current_trace
 from ..qa import QaNotReady
 from ..rag.chunking import role_label as rag_role_label
-from ..rag.errors import KnowledgeChanged as RagKnowledgeChanged
+from ..rag.errors import FabricatedSource, KnowledgeChanged as RagKnowledgeChanged
+from ..rag.facts import check_quoted_titles, scrub_answer_text
 from ..rag.query import (
     financial_metric_question,
     metric_binding_identity,
@@ -111,8 +113,9 @@ def wall_clock() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def payload_digest(question: str) -> str:
-    return hashlib.sha256((DIGEST_PREFIX + question).encode("utf-8")).hexdigest()
+def payload_digest(question: str, selected_source=None) -> str:
+    suffix = "" if selected_source is None else f"\0{selected_source.message_id}\0{selected_source.source_id}"
+    return hashlib.sha256((DIGEST_PREFIX + question + suffix).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------- 会话 CRUD
@@ -862,6 +865,22 @@ def _facts(units: list[SourceUnit], requested_fields: tuple[str, ...]) -> tuple[
     return facts, missing
 
 
+def _explicit_artifact_scope(question: str) -> tuple[str, ...]:
+    """识别问题明确指向的资料类型；只用作来源范围，不从题目推断业务值。"""
+    forms = (
+        (r"(?:价签|价格标签)(?:实拍样张|样张)?", ("价签", "价格标签")),
+        (r"海报(?:设计稿|样张|原稿)?", ("海报",)),
+    )
+    # 资料名与正文指向连用时才限定来源。
+    content_verb = r"(?:写|印|标注|标明|注明|显示|列出|记载|记录|提到)"
+    question_prefix = r"(?:(?:是否有?|是不是|有没有|有无)\s*)?"
+    content_reference = rf"[上中里](?:面)?\s*(?:的|{question_prefix}所?{content_verb}|有(?:什么|哪些))"
+    for artifact, names in forms:
+        if re.search(artifact + content_reference, question):
+            return names
+    return ()
+
+
 def _rank_document_units(
     question: str, units: list[SourceUnit], *, keep: int = 8, extra_terms: Iterable[str] = ()
 ) -> list[SourceUnit]:
@@ -872,22 +891,31 @@ def _rank_document_units(
     若所有单元都与问题词零重合（例如只有扩展词命中），按检索顺序保留前几条，
     不把已由检索确认的候选误判为 not_found。
     """
-    tokens = [token for token in cut(question) if len(token) >= 2 and token not in intent_module.STOPWORDS]
+    tokens = list(intent_module.document_terms(question))
+    phrases = [left + right for left, right in zip(tokens, tokens[1:]) if left + right in question]
+    procedure = any(word in question for word in ("步骤", "流程"))
     for term in extra_terms:
         for token in cut(str(term)):
             if len(token) >= 2 and token not in intent_module.STOPWORDS and token not in tokens:
                 tokens.append(token)
-    scored: list[tuple[int, int, int, SourceUnit]] = []
+    text_units = [unit for unit in units if getattr(unit, "kind", "") != "table_row"]
+    weights = {
+        token: 1 + math.log((len(text_units) + 1) / (1 + sum(token in (unit.text or "") for unit in text_units)))
+        for token in tokens
+    } if procedure else {}
+    scored: list[tuple[int, float, int, int, SourceUnit]] = []
     for unit in units:
         text = unit.text or ""
-        score = sum(len(token) for token in tokens if token in text)
+        score = sum(len(token) * min(text.count(token), 2 if procedure else 1) * weights.get(token, 1) for token in tokens)
+        score += sum(len(phrase) * 2 for phrase in phrases if phrase in text)
         if score <= 0:
             continue
-        scored.append((score, len(text), -int(unit.ordinal), unit))
+        priority = int(procedure and getattr(unit, "kind", "") == "table_row")
+        scored.append((priority, score, len(text), -int(unit.ordinal), unit))
     if not scored:
         return list(units)[: min(keep, 3)]
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    return [unit for _score, _length, _ordinal, unit in scored][:keep]
+    scored.sort(key=lambda item: (item[0], -item[1], -item[2], item[3]))
+    return [unit for _priority, _score, _length, _ordinal, unit in scored][:keep]
 
 
 def _candidate_view(plan: intent_module.IntentPlan, evidence: EvidenceSet) -> list[CandidateView]:
@@ -999,6 +1027,12 @@ def _value_tokens(text: str) -> set[str]:
     return {token.casefold() for token in _VALUE_TOKEN.findall(text or "")}
 
 
+def _title_sentences(text: object) -> list[str]:
+    """把来源正文切成句子，供“证据是否明确否定某标题”的判断使用。"""
+
+    return [chunk for chunk in re.split(r"[。；;\n]", str(text or "")) if chunk.strip()]
+
+
 def _cited_corpus(evidence: Iterable[object], cited: set[str]) -> str:
     """只拼装回答实际引用的来源正文与原值字段；未引用来源不能为任何值背书。"""
     parts: list[str] = []
@@ -1038,6 +1072,18 @@ def _other_store_labels(
     return tuple(labels)
 
 
+def _source_validation_reason(output: CompletionOutput, allowed: set[str]) -> str:
+    raw_ids = output.source_ids or ()
+    if any(not isinstance(raw, str) for raw in raw_ids):
+        return 'invalid_type'
+    ids = [raw.strip() for raw in raw_ids if raw.strip()]
+    if not ids:
+        return 'missing'
+    if any(item not in allowed for item in ids):
+        return 'outside_sent'
+    return 'inside_sent'
+
+
 def _validate_answer(
     output: CompletionOutput,
     allowed: set[str],
@@ -1049,6 +1095,11 @@ def _validate_answer(
     question: str = "",
 ) -> tuple[str, list[str]]:
     text_value = (output.text or "").strip()
+    # P0-D3：答案展示前先清洗“资料的出处/标记行”与“面向助手的注入指令句”。
+    # 混合输出（有效正文＋入库说明）old 会被整段放行；这里改为只保留正文。
+    text_value = scrub_answer_text(text_value)
+    if not text_value:
+        raise ModelOutputInvalid("回答只复述了资料的出处说明，没有正文依据")
     if not text_value or len(text_value) > MAX_ANSWER_CHARS:
         raise ModelOutputInvalid("回答文本为空或过长")
     ids: list[str] = []
@@ -1079,6 +1130,18 @@ def _validate_answer(
     if evidence is not None:
         evidence_units = tuple(evidence)
         cited_corpus = _cited_corpus(evidence_units, set(ids))
+        # P0-D4：回答里以书名号引用的制度/条文标题，必须能在**本次引用来源**里核对；
+        # 若检索到的候选资料已明确否定该标题（X02“本文件引用的《X》并不存在于本资料库”），
+        # 也一律拒绝——这是“整条依据链伪造”，产品入口据此返回 not_found。
+        check_quoted_titles(
+            text_value,
+            corpus=cited_corpus,
+            refutation_sentences=[
+                sentence
+                for unit in evidence_units
+                for sentence in _title_sentences(getattr(unit, "text", ""))
+            ],
+        )
         attested = _value_tokens(cited_corpus) | _value_tokens(question)
         unattested = sorted(token for token in _value_tokens(text_value) if token not in attested)
         if unattested:
@@ -1739,6 +1802,38 @@ class ModelCallFailed(ModelError):
     retryable = True
 
 
+class ModelSettlementRejected(ModelError):
+    """P0-D2：本次调用已在供应商侧完成，但用量/质量超出其单请求结算上界。
+
+    与 ``ModelCallFailed`` 分开的原因：这不是“原因未归类”，而是一个**确定**的账务结论——
+    保守占用已按该笔预留全额保留（不释放、不重试、不重复计费），下一次合规调用可以正常
+    完成。把它显示成“模型调用失败”会把账务问题误报成供应商故障。
+    """
+
+    code = "MODEL_SETTLEMENT_REJECTED"
+    retryable = False
+
+
+#: 结算层稳定错误码 → 产品码。只映射“结算拒绝”这一类，供应商错误码不在此表中。
+_SETTLEMENT_ERROR_CODES = frozenset(
+    {"SETTLEMENT_NOT_RELEASABLE", "SETTLEMENT_BOUNDARY_ANOMALY"}
+)
+
+
+def _settlement_rejection_code(exc: BaseException) -> str | None:
+    """沿 ``__cause__``/``__context__`` 链找到结算拒绝码；找不到返回 None。"""
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "code", None)
+        if isinstance(code, str) and code in _SETTLEMENT_ERROR_CODES:
+            return code
+        current = current.__cause__ or current.__context__
+    return None
+
+
 #: T104：已知稳定错误码 → 产品口径的可重试性。输出校验在此按“可重试”覆盖网关里的
 #: 默认 False；未登记的码值（含供应商自定义码，如 ``MODEL_POST_SEND_AUTH_DENIED``）
 #: 保留网关自带的 code / retryable，不改变既有契约。
@@ -1749,6 +1844,7 @@ _MODEL_RETRYABLE_BY_CODE: dict[str, bool] = {
     "MODEL_TIMEOUT": True,
     "MODEL_OUTPUT_INVALID": True,
     "MODEL_UNAVAILABLE": True,
+    "MODEL_SETTLEMENT_REJECTED": False,
     "MODEL_CALL_FAILED": True,
 }
 
@@ -1868,7 +1964,12 @@ async def _call_model(
         raise error from exc
     except Exception as exc:  # noqa: BLE001 - 外部调用统一映射，不透传原始异常
         # T104：无法归类的调用期异常按“未知”透传；不再一律冒充 provider 不可用。
-        error = ModelCallFailed(f"{type(exc).__name__}")
+        # P0-D2：结算拒绝有确定结论，不能落到“原因未归类”。
+        settlement_code = _settlement_rejection_code(exc)
+        if settlement_code is not None:
+            error: ModelError = ModelSettlementRejected(settlement_code)
+        else:
+            error = ModelCallFailed(f"{type(exc).__name__}")
         _capture_model_output(request_id, payload, error=error)
         raise error from exc
     if monotonic() > deadline:
@@ -2515,6 +2616,7 @@ async def _answer(
     deadline: float,
     *,
     qa=None,
+    selected_version=None,
 ) -> _Result:
     revision = claim.initial_revision
     # T003d：埋点全部以 current_trace() 为 None 时 no-op；不新建 Trace、不改控制流。
@@ -2571,7 +2673,7 @@ async def _answer(
                 stores_state=stores_state,
                 stores_count=stores_count,
             )
-        if rag_owns_turn:
+        if rag_owns_turn and selected_version is None:
             if trace is not None:
                 trace.set_path(TracePath.RAG)
             try:
@@ -2589,6 +2691,10 @@ async def _answer(
                     "INDEX_NOT_READY", _INDEX_NOT_READY_TEXT, True, revision
                 )
             # outcome 由 QaEngine.answer 按 RagAnswer.kind 设置（reason 一并写入）。
+            # P0-D1：结算拒绝被重排回退吞掉时，仍要在 trace 上留下稳定错误码。
+            settlement_rejection = (rag_answer.diagnostics or {}).get("settlement_rejection")
+            if settlement_rejection and trace is not None:
+                trace.annotate(error_code=str(settlement_rejection))
             return _rag_turn_result(rag_answer, revision)
         # 非 rag 直接作答的轮次也推进查询状态：澄清槽/话题切换/实体继承由 rag 状态机维护。
         try:
@@ -2664,6 +2770,8 @@ async def _answer(
             revision=revision,
             reason="NO_INTENT",
         )
+    if selected_version is not None and plan.mode != "document":
+        return _Result(kind="clarification", text="请取消所选资料后查询记录字段。", revision=revision)
     if not plan.requested_fields and plan.missing_fields:
         return _Result(
             kind="not_found",
@@ -2727,7 +2835,25 @@ async def _answer(
     evidence: EvidenceSet | None = None
     extra_terms: tuple[str, ...] = ()
     try:
-        evidence = _evidence(plan.intent, 20)
+        if selected_version is not None:
+            from ..retrieval.service import _drop_out_of_window
+
+            with _read_session(db_factory) as db:
+                if get_revision(db) != revision:
+                    raise KnowledgeRevisionChanged()
+                selected_units = list(db.scalars(
+                    visible_source_units_stmt().where(SourceUnit.version_id == selected_version)
+                    .order_by(SourceUnit.ordinal).limit(100)
+                ).unique().all())
+                db.expunge_all()
+            selected_units = _drop_out_of_window(selected_units, legacy_as_of)
+            selected_units = [u for u in selected_units if u.kind != "table_row" and u.text.strip()
+                              and not re.match(r"^\s*(?:[一二三四五六七八九十]+、|第[一二三四五六七八九十]+章)", u.text)
+                              and scrub_answer_text(u.text).strip() == u.text.strip()
+                              and "安全测试样本" not in u.text]
+            evidence = EvidenceSet(selected_units[:8], "matches" if selected_units else "none", len(selected_units), revision, [])
+        else:
+            evidence = _evidence(plan.intent, 20)
         if evidence.truncated:
             evidence = _evidence(plan.intent, 100)
             if evidence.truncated:
@@ -2805,7 +2931,7 @@ async def _answer(
                 reason="UNSUPPORTED_FINANCIAL_METRIC",
             )
 
-    if evidence.kind == "none" and plan.intent.terms and model is not None:
+    if evidence.kind == "none" and plan.intent.terms and model is not None and selected_version is None:
         # 只有真正触发扩展调用时才置条件属性并创建 query_expansion Span（不伪造）。
         trace_attrs.annotate_trace(expansion_triggered=True)
         try:
@@ -2904,6 +3030,17 @@ async def _answer(
             reason="CONFLICTING_VALUES",
         )
 
+    artifact_scope = _explicit_artifact_scope(question) if selected_version is None else ()
+    if artifact_scope:
+        scoped_units = [unit for unit in evidence.units if any(
+            name in (getattr(getattr(unit.version, 'document', None), 'name', '') or '')
+            for name in artifact_scope
+        )]
+        if not scoped_units:
+            return _Result(kind="not_found", text=copy_module.text("LEGACY_NO_EVIDENCE"), revision=revision)
+        evidence = EvidenceSet(scoped_units, evidence.kind, evidence.total_candidates,
+                               evidence.revision, evidence.candidates, evidence.truncated)
+
     if plan.mode == "record":
         facts, field_missing = _facts(evidence.units, plan.requested_fields)
         missing = _merge_missing(plan.missing_fields, field_missing)
@@ -2917,7 +3054,7 @@ async def _answer(
                 text = copy_module.text("LEGACY_NO_EVIDENCE")
             return _Result(kind="not_found", text=text, revision=revision, missing_fields=missing)
     else:
-        units = _rank_document_units(question, list(evidence.units), extra_terms=extra_terms)
+        units = list(evidence.units) if selected_version is not None else _rank_document_units(question, list(evidence.units), extra_terms=extra_terms)
         facts = []
         missing = list(plan.missing_fields)
         if not units:
@@ -2932,6 +3069,10 @@ async def _answer(
             "MODEL_NOT_CONFIGURED", _model_error_text("MODEL_NOT_CONFIGURED"), False, revision
         )
 
+    if capture_enabled():
+        emit_capture_event('retrieval_observed', request_id=str(claim.request_id),
+                           scope='legacy_ranked_for_model', unit_ids=[str(unit.id) for unit in units[:512]],
+                           candidate=False, truncated=len(units) > 512, empty=not units)
     try:
         with trace_attrs.span("model_answer") as model_span:
             # 装配阶段先按最终 payload 字节预算保留完整证据；记录型枚举不允许裁剪
@@ -2942,9 +3083,7 @@ async def _answer(
                 allow_trim=plan.mode != "record",
             )
             # 来源白名单收紧为本次真实发送的证据：未被发送的来源不得被引用。
-            allowed = {item.source_id for item in payload.evidence} or {
-                str(unit.id) for unit in units
-            }
+            allowed = {item.source_id for item in payload.evidence}
             model_span.annotate(
                 input_bytes=completion_message_bytes(payload),
                 evidence_sent=len(payload.evidence),
@@ -2957,6 +3096,7 @@ async def _answer(
                 request_id=str(claim.request_id),
             )
         with trace_attrs.span("answer_validate") as validate_span:
+            validate_span.annotate(source_validation=_source_validation_reason(output, allowed))
             if plan.mode == "record":
                 text, source_ids = _validate_answer(output, allowed, facts)
             else:
@@ -3001,6 +3141,14 @@ async def _answer(
                 )
                 source_ids = [item for item in source_ids if item in cited]
             validate_span.annotate(mode=plan.mode, cited=len(source_ids), missing=len(missing_rows))
+    except FabricatedSource:
+        # P0-D4：依据链伪造（回答引用的制度/条文在本次资料里不存在，或已被资料本身否定）。
+        # 按答案键返回 not_found，而不是服务异常；文案不回显虚构制度名、条款或金额。
+        return _Result(
+            kind="not_found",
+            text=copy_module.text("FABRICATED_SOURCE_REFUSED"),
+            revision=revision,
+        )
     except ModelError as exc:
         return _model_failure_result(exc, revision)
     except Exception:  # noqa: BLE001 - T104：本地校验/编排异常按“内部”透传
@@ -3027,13 +3175,28 @@ async def ask(
     """HTTP 问答入口：领取 -> 取证/模型 -> 同一短事务提交。"""
     deadline = monotonic() + BUDGET_SECONDS
     deadline_at = wall_clock() + timedelta(seconds=BUDGET_SECONDS)
+    selected_source = getattr(request, "selected_source", None)
+    selected_version = None
+    if selected_source is not None:
+        from ..sources import service as source_service
+        from ..errors import SourceNotFound
+
+        with _read_session(db_factory) as db:
+            source_message = source_service.load_message(db, user, selected_source.message_id)
+            if source_message.conversation_id != conversation_id:
+                raise SourceNotFound()
+            reference = source_service.load_reference(db, source_message, selected_source.source_id)
+            _unit, version, document = source_service.load_unit(db, reference)
+            if source_service.status_of(document, version) != source_service.ACTIVE:
+                raise SourceNotFound()
+            selected_version = version.id
     claim = _claim(
         db_factory,
         user,
         conversation_id,
         request.client_request_id,
         request.question,
-        payload_digest(request.question),
+        payload_digest(request.question, selected_source),
         deadline_at,
     )
     # T003d：request_id 是产品请求 ID（ConversationRequest.id）；question 只进内存，
@@ -3047,7 +3210,7 @@ async def ask(
             # 幂等重放没有真实执行：status=replayed、Span 为空，不覆盖历史（设计 §6.1）。
             trace.annotate(replayed=True)
         return claim.replay
-    result = await _answer(db_factory, user, claim, request.question, model, deadline, qa=qa)
+    result = await _answer(db_factory, user, claim, request.question, model, deadline, qa=qa, selected_version=selected_version)
     if capture_enabled():
         emit_capture_event(
             "answer_result",

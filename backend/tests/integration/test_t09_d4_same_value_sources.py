@@ -24,6 +24,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
+from mktkb.documents.models import SourceUnit
 from mktkb.ingestion.worker import run_one_job
 from mktkb.retrieval.index import resolve_requested_role
 
@@ -108,7 +109,7 @@ def _seed_same_value_state(app, admin, employee) -> dict:
         "positions": positions,
         "v2": d01["version"]["id"],
         "v3": v04["version"]["id"],
-        "notice": notice["document"]["id"],
+        "notice_version": notice["version"]["id"],
         "revision": fourth["revision"],
     }
 
@@ -120,12 +121,19 @@ def _answer_evidence(gateway) -> list[dict]:
     return calls[-1]["evidence"]
 
 
-def _notice_source_id(evidence: list[dict]) -> str:
-    """正文通知单元：证据里正文含“临时调整至”的那一条（fixture 正文，非产品常量）。"""
-    for item in evidence:
-        if "临时调整至" in item["text"]:
-            return item["source_id"]
-    raise AssertionError(evidence)
+def _notice_source_id(app, evidence: list[dict], notice_version_id: str) -> str:
+    """在实际发给模型的证据中定位本次发布的 V01 通知单元。"""
+    version_id = uuid.UUID(notice_version_id)
+    matches = []
+    with app.state.db.session() as db:
+        for item in evidence:
+            source_id = item["source_id"]
+            unit = db.get(SourceUnit, uuid.UUID(source_id))
+            assert unit is not None, item
+            if unit.version_id == version_id:
+                matches.append(source_id)
+    assert len(matches) == 1, (notice_version_id, evidence, matches)
+    return matches[0]
 
 
 def _row_identifier(evidence: list[dict]) -> tuple[str, str]:
@@ -163,13 +171,13 @@ def test_same_value_two_sources_answers_with_cited_sources(chat_app, chat_admin,
 
 def test_same_value_single_cited_source_answers_with_that_source(chat_app, chat_admin, chat_employee):
     """同值双来源、模型只引用其中一条（正文通知）：必须 answer，来源就是被引用的那一条。"""
-    _seed_same_value_state(chat_app, chat_admin, chat_employee)
+    state = _seed_same_value_state(chat_app, chat_admin, chat_employee)
     gateway = chat_app.state.model_gateway
     gateway.answer_text = STATEMENT
     first = _ask(chat_employee, QUESTION)
     assert first["kind"] == "answer", first
     evidence = _answer_evidence(gateway)
-    notice_id = _notice_source_id(evidence)
+    notice_id = _notice_source_id(chat_app, evidence, state["notice_version"])
 
     gateway.source_ids = (notice_id,)
     payload = _ask(chat_employee, QUESTION)
@@ -229,14 +237,15 @@ def test_same_value_rejects_forged_value(chat_app, chat_admin, chat_employee):
 
 def test_same_value_rejects_echo_from_uncited_row(chat_app, chat_admin, chat_employee):
     """未引用行不能为回答背书：只引用正文通知，却回显表格行的标识，仍必须拒绝。"""
-    _seed_same_value_state(chat_app, chat_admin, chat_employee)
+    state = _seed_same_value_state(chat_app, chat_admin, chat_employee)
     gateway = chat_app.state.model_gateway
     gateway.answer_text = STATEMENT
     first = _ask(chat_employee, QUESTION)
     assert first["kind"] == "answer", first
     evidence = _answer_evidence(gateway)
-    notice_id = _notice_source_id(evidence)
-    field_name, field_value = _row_identifier(evidence)
+    notice_id = _notice_source_id(chat_app, evidence, state["notice_version"])
+    uncited_evidence = [item for item in evidence if item["source_id"] != notice_id]
+    field_name, field_value = _row_identifier(uncited_evidence)
 
     gateway.answer_text = f"城东店的宣传海报位置：{SAME_VALUE}；{field_name}：{field_value}。"
     gateway.source_ids = (notice_id,)
